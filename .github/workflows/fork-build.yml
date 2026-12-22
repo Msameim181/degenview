@@ -1,0 +1,92 @@
+name: Fork build (macOS, unsigned)
+
+# Only for this fork, on the `fork-builds` branch. It is NOT the upstream release: no signing, no
+# notarization, no secrets. It runs tools/bundle.sh, which builds an unsigned app when it is given
+# no signing identity, and publishes the zip as a pre-release of this fork.
+on:
+  push:
+    branches: [fork-builds]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fork-build
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build:
+    name: Build the app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # No build cache: what is published is what this job compiled from the commit.
+      - name: Build the unsigned app bundle
+        run: ./tools/bundle.sh
+
+      - name: Zip it with a checksum
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7)"
+          name="DegenView-unofficial-${short}-macos-arm64"
+          mkdir -p dist
+          ditto -c -k --keepParent target/DegenView.app "dist/${name}.zip"
+          (cd dist && shasum -a 256 "${name}.zip" > "${name}.zip.sha256")
+          cat "dist/${name}.zip.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fork-build
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish a pre-release of this fork
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: fork-build
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN: ${{ github.run_number }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7)"
+          tag="fork-build-${RUN}-${short}"
+          cat > notes.md <<NOTES
+          **Unofficial build of a fork. Not made, signed or supported by the DegenView project.**
+
+          Built from commit [\`${short}\`](https://github.com/${REPO}/commit/${SHA}) of this fork: DegenView with the in-memory older-candle store from upstream pull request degenview/degenview#1649 (switching timeframes back and forth does not download the older history again). The code is GPL-3.0-only, and this repository holds the source of exactly what was built.
+
+          - Apple Silicon (arm64) only.
+          - **Unsigned and not notarized.** macOS will refuse the first start. Unzip it, then either right-click the app and choose Open, or run \`xattr -dr com.apple.quarantine DegenView.app\`.
+          - macOS will ask for Keychain access: this build is a different program from the official signed app, so it cannot read the official app's saved keys without asking. Prefer "Allow" once over "Always Allow".
+          - Background alerts use the in-app fallback (the unsigned helper is not set up).
+          - Check the download with the \`.sha256\` file.
+          NOTES
+          gh release create "$tag" dist/* \
+            --repo "$REPO" --target "$SHA" --prerelease \
+            --title "Unofficial fork build ${short}" --notes-file notes.md
